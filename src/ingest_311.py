@@ -10,6 +10,7 @@ import argparse
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
 import pandas as pd
@@ -48,7 +49,7 @@ SELECT_COLUMNS = [
 def fetch_chunk(limit: int, offset: int) -> list[dict[str, Any]]:
     params = {
         "$select": ",".join(SELECT_COLUMNS),
-        "$order": "created_date DESC",
+        "$order": "created_date DESC, unique_key DESC",
         "$limit": limit,
         "$offset": offset,
     }
@@ -57,13 +58,19 @@ def fetch_chunk(limit: int, offset: int) -> list[dict[str, Any]]:
     return response.json()
 
 
-def ingest(limit: int, chunk_size: int) -> Path:
-    RAW_DIR.mkdir(parents=True, exist_ok=True)
+def collect_records(limit: int, chunk_size: int) -> list[dict[str, Any]]:
+    """Reject malformed API responses before publishing any data."""
+    if limit <= 0 or chunk_size <= 0:
+        raise ValueError("limit and chunk_size must be positive")
 
     records: list[dict[str, Any]] = []
     for offset in range(0, limit, chunk_size):
         current_limit = min(chunk_size, limit - offset)
         chunk = fetch_chunk(current_limit, offset)
+        if not isinstance(chunk, list) or len(chunk) > current_limit:
+            raise ValueError(f"Invalid page at offset {offset}")
+        if any(not isinstance(row, dict) or not str(row.get("unique_key") or "").strip() for row in chunk):
+            raise ValueError(f"Missing unique_key at offset {offset}")
         if not chunk:
             break
         records.extend(chunk)
@@ -74,6 +81,12 @@ def ingest(limit: int, chunk_size: int) -> Path:
     if not records:
         raise RuntimeError("No records returned from NYC Open Data.")
 
+    return records
+
+
+def ingest(limit: int, chunk_size: int) -> Path:
+    records = collect_records(limit, chunk_size)
+    RAW_DIR.mkdir(parents=True, exist_ok=True)
     raw = pd.DataFrame.from_records(records)
     for column in SELECT_COLUMNS:
         if column not in raw.columns:
@@ -81,7 +94,6 @@ def ingest(limit: int, chunk_size: int) -> Path:
     raw = raw[SELECT_COLUMNS]
 
     output_path = RAW_DIR / "nyc_311_raw.parquet"
-    raw.to_parquet(output_path, index=False)
 
     metadata = {
         "dataset_id": DATASET_ID,
@@ -95,7 +107,14 @@ def ingest(limit: int, chunk_size: int) -> Path:
         "storage_file": str(output_path.relative_to(PROJECT_ROOT)),
         "note": "Public NYC Open Data sample for local analytics portfolio use.",
     }
-    (RAW_DIR / "source_metadata.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+    # Finish both serializations before changing any visible files.
+    with TemporaryDirectory(dir=RAW_DIR) as stage:
+        pending = Path(stage) / output_path.name
+        manifest = Path(stage) / "source_metadata.json"
+        raw.to_parquet(pending, index=False)
+        manifest.write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+        pending.replace(output_path)
+        manifest.replace(RAW_DIR / manifest.name)
     print(f"Saved raw sample to {output_path}")
     return output_path
 

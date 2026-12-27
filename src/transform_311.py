@@ -38,7 +38,7 @@ EXPORT_TABLES = [
 
 
 def run_sql_file(connection: duckdb.DuckDBPyConnection, sql_path: Path) -> None:
-    sql = sql_path.read_text(encoding="utf-8").replace("{{ raw_path }}", RAW_PATH.as_posix())
+    sql = sql_path.read_text(encoding="utf-8").replace("{{ raw_path }}", RAW_PATH.as_posix().replace("'", "''"))
     print(f"Running {sql_path.relative_to(PROJECT_ROOT)}")
     connection.execute(sql)
 
@@ -51,14 +51,25 @@ def export_powerbi_csvs(connection: duckdb.DuckDBPyConnection) -> None:
         print(f"Exported {output_path.relative_to(PROJECT_ROOT)}")
 
 
+def rebuild_tables(connection: duckdb.DuckDBPyConnection) -> None:
+    """Commit bronze, silver, and gold together so SQL errors cannot mix runs."""
+    connection.begin()
+    try:
+        for sql_file in SQL_FILES:
+            run_sql_file(connection, sql_file)
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+
+
 def transform() -> Path:
     if not RAW_PATH.exists():
         raise FileNotFoundError(f"Raw file not found: {RAW_PATH}. Run src/ingest_311.py first.")
 
     PROCESSED_DIR.mkdir(parents=True, exist_ok=True)
     with duckdb.connect(str(DB_PATH)) as connection:
-        for sql_file in SQL_FILES:
-            run_sql_file(connection, sql_file)
+        rebuild_tables(connection)
         export_powerbi_csvs(connection)
 
     print(f"DuckDB database saved to {DB_PATH}")
